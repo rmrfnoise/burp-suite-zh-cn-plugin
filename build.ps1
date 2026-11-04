@@ -1,13 +1,13 @@
 # ---------------------------------------------------------------------------
-# burp-suite-zh-cn-plugin - 本地构建脚本（Windows PowerShell 5.1+ / PowerShell 7+）
+# burp-suite-zh-cn-plugin - local build script (Windows PowerShell 5.1+ / PowerShell 7+)
 #
-# 用途：
-#   补词条、改 Java 代码后，重新生成 dist 里的 jar。
+# Purpose:
+#   Rebuild the jar in dist after editing dictionary entries or Java code.
 #
-# 用法：
-#   .\build.ps1                     自测构建，产物标记为 dev
-#   .\build.ps1 -Version x.x.x      发布构建
-#   .\build.ps1 -Clean
+# Usage:
+#   .\build.ps1                     dev build (artifact is marked "dev")
+#   .\build.ps1 -Version x.x.x      release build
+#   .\build.ps1 -Clean              clean the build directory first
 # ---------------------------------------------------------------------------
 [CmdletBinding()]
 param(
@@ -17,11 +17,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Windows PowerShell 5.1 有时默认使用旧 TLS；Maven Central 需要 TLS 1.2+
+# Windows PowerShell 5.1 may default to old TLS; Maven Central requires TLS 1.2+
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 } catch {
-    # PowerShell 7 或没有 ServicePointManager 的环境
+    # PowerShell 7 or an environment without ServicePointManager
 }
 
 $Root = $PSScriptRoot
@@ -33,24 +33,24 @@ $ApiSha256 = 'c091788bdd9e8eaef56d52404b19dc52cee4038e54a594376ff295ac7f6524f8'
 Push-Location $Root
 try {
     if ($Version -ne 'dev' -and $Version -notmatch '^\d+\.\d+\.\d+$') {
-        throw "版本号格式不对：$Version（格式：x.x.x）"
+        throw "Invalid version format: $Version (expected x.x.x)"
     }
     if ($Version -eq 'dev') {
-        Write-Host '未指定 -Version，产物标记为 dev（自测用，不是发布版）。'
+        Write-Host 'No -Version given, artifact is marked "dev" (for testing, not a release).'
     }
 
-    # 1. 准备 Montoya API（只用于编译，不打进 jar）
+    # 1. Prepare Montoya API (compile-time only, not bundled into the jar)
     if (-not (Test-Path $ApiJar)) {
-        Write-Host "下载 Montoya API $ApiVersion ..."
+        Write-Host "Downloading Montoya API $ApiVersion ..."
         New-Item -ItemType Directory -Force -Path (Split-Path $ApiJar) | Out-Null
         Invoke-WebRequest -UseBasicParsing -Uri $ApiUrl -OutFile $ApiJar
     }
     $actualHash = (Get-FileHash $ApiJar -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualHash -ne $ApiSha256) {
-        throw "Montoya API SHA256 不匹配：$actualHash"
+        throw "Montoya API SHA256 mismatch: $actualHash"
     }
 
-    # 2. 清理并编译 Java 源码
+    # 2. Clean and compile Java sources
     if ($Clean -and (Test-Path 'build')) {
         Remove-Item 'build' -Recurse -Force
     }
@@ -63,19 +63,19 @@ try {
         Sort-Object FullName |
         ForEach-Object { $_.FullName }
     if (-not $sources) {
-        throw 'src\main\java 下没有找到 Java 源文件'
+        throw 'No Java source files found under src\main\java'
     }
 
     & javac -encoding UTF-8 --release 17 -Xlint:all -Xlint:-options -Xlint:-serial `
         -cp $ApiJar -d 'build\classes' @sources
     if ($LASTEXITCODE -ne 0) {
-        throw "javac 编译失败，exit code $LASTEXITCODE"
+        throw "javac failed, exit code $LASTEXITCODE"
     }
 
-    # 3. 词库打进 jar，作为首次启动/升级时的内置副本
+    # 3. Bundle the dictionary into the jar as the built-in copy for first run / upgrade
     Copy-Item 'src\main\resources\dict.json' 'build\classes\dict.json' -Force
 
-    # 4. 生成 manifest
+    # 4. Generate manifest
     $buildTime = Get-Date -Format 'yyyyMMdd-HHmm'
     $manifest = @(
         'Manifest-Version: 1.0',
@@ -86,19 +86,19 @@ try {
     [IO.File]::WriteAllText((Join-Path $Root 'build\MANIFEST.MF'), $manifest,
         [Text.UTF8Encoding]::new($false))
 
-    # 5. 打包
+    # 5. Package
     $OutJar = Join-Path $Root "dist\burp-suite-zh-cn-plugin-$Version.jar"
     if (Test-Path $OutJar) {
         try {
             Remove-Item $OutJar -Force
         } catch {
-            throw "无法覆盖 $OutJar。请先在 Burp 里 Remove 扩展，或关闭 Burp 后重试。"
+            throw "Cannot overwrite $OutJar. Remove the extension in Burp first, or close Burp and retry."
         }
     }
 
     & jar cfm $OutJar (Join-Path $Root 'build\MANIFEST.MF') -C 'build\classes' .
     if ($LASTEXITCODE -ne 0) {
-        throw "jar 打包失败，exit code $LASTEXITCODE"
+        throw "jar packaging failed, exit code $LASTEXITCODE"
     }
 
     $hash = (Get-FileHash $OutJar -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -106,12 +106,12 @@ try {
     $dictVersion = if ($dictText -match '"version"\s*:\s*(\d+)') { $Matches[1] } else { '?' }
 
     Write-Host ''
-    Write-Host "构建完成：$OutJar"
-    Write-Host "插件版本：$Version+$buildTime"
-    Write-Host "词库版本：$dictVersion"
-    Write-Host "SHA256  ：$hash"
+    Write-Host "Build complete:  $OutJar"
+    Write-Host "Plugin version:  $Version+$buildTime"
+    Write-Host "Dict version:    $dictVersion"
+    Write-Host "SHA256:          $hash"
     Write-Host ''
-    Write-Host '下一步：Burp → Extensions → Remove 旧扩展 → Add 这个 jar。'
+    Write-Host 'Next: Burp > Extensions > Remove the old extension > Add this jar.'
 }
 finally {
     Pop-Location
