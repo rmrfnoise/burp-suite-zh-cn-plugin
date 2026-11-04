@@ -1,0 +1,19 @@
+# 构建产物（jar 通过 GitHub Releases 发布）
+build/
+dist/
+
+# 依赖（build.ps1 会自动下载 Montoya API）
+lib/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.class
+
+# 运行期与系统文件
+*.log
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db
