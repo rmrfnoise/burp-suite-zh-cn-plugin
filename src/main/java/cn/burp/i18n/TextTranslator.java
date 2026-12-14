@@ -1,26 +1,23 @@
 package cn.burp.i18n;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 文本翻译引擎：输入一段界面文本，输出译文。
+ * 文本翻译引擎：输入一段界面文本，输出译文。只做字符串运算，不碰界面/磁盘。
  *
- * <p>这一层只做字符串运算，不装监听器、不启动定时器、不写文件，便于单独推理和测试。
- *
- * <h2>匹配顺序（自上而下，先命中者生效）</h2>
+ * <h2>匹配顺序（先命中者生效）</h2>
  * <ol>
- *   <li>噪声过滤：字符集名、文件大小、URL、哈希，直接放弃；</li>
- *   <li>数字实体还原：{@code &#31449;&#28857;} 解成"站点"，避免已译中文被再翻一次；</li>
- *   <li>整串精确匹配 → 去首尾空白 → 解码实体 → 容错匹配（末尾句号）；</li>
- *   <li>硬换行压平（{@code text/plain} 面板会在句中插 {@code \n}）；</li>
- *   <li>正则规则（带数字的动态文本）；</li>
- *   <li>编号前缀（{@code 2. Live audit from Proxy…}）；</li>
- *   <li>HTML：整段压平 → 块级元素 → {@code <br>} 分行 → 标签间片段。</li>
+ *   <li>结果缓存（同一段文本只算一次，词库换快照时自动失效）；</li>
+ *   <li>数字实体还原（避免已译中文被再翻一次）；</li>
+ *   <li>已含中文 / 噪声（URL、大小、哈希）直接放弃；</li>
+ *   <li>精确匹配 → 去首尾空白 → 实体还原 → 容错末尾句号；</li>
+ *   <li>硬换行压平 → 正则规则 → 编号前缀 → HTML 逐级退让。</li>
  * </ol>
  *
- * <p>任何一步都不做"半句替换"：要么整段命中并整体替换，要么原样返回。
- * 局部替换会把 {@code Send to Repeater} 翻成"发送 to Repeater"这种四不像。
+ * <p>任何一步都不做"半句替换"：要么整段命中整体替换，要么原样返回。
  */
 final class TextTranslator {
 
@@ -29,8 +26,7 @@ final class TextTranslator {
      *
      * @param text    输出文本（未命中时就是原文）
      * @param changed 是否真的改动了
-     * @param dynamic 是否由正则/编号规则命中。这类文本 Burp 会周期性重写，
-     *                调用方需要把组件登记为热点做高频复核，否则会闪回英文
+     * @param dynamic 是否由正则/编号规则命中；这类文本 Burp 会周期性重写，调用方要登记热点复核
      */
     record Result(String text, boolean changed, boolean dynamic) {
         static Result unchanged(String text) {
@@ -41,38 +37,62 @@ final class TextTranslator {
     /** 块级元素。整篇说明文档压不平，就按块逐个查。 */
     private static final Pattern BLOCK = Pattern.compile(
             "(?is)<(p|li|div|section|article|h[1-6]|td|th|blockquote|dd|dt)(\\s[^>]*)?>(.*?)</\\1>");
-
-    /** 按 {@code <br>} 切行。Burp 的说明常是"一行一句 + 手工换行"。 */
     private static final Pattern BR = Pattern.compile("(?i)<br\\s*/?>");
-
-    /** 行首项目符号（·、•、-、–、—、*），不算正文，去掉才好查词。 */
+    /** 行首项目符号（·、•、-、–、—、*），不算正文。 */
     private static final Pattern LINE_MARK = Pattern.compile("^([\u00b7\u2022\\-\u2013\u2014*]\\s*)");
-
-    /** 连续空白，用于把被硬换行打断的整句压回一行。 */
     private static final Pattern SQUASH = Pattern.compile("\\s+");
 
-    /** 整段压平后允许查词的最大长度。再长就是整篇文档，交给逐块/逐段处理。 */
     private static final int MAX_FLAT_PROBE = 1500;
-    /** 单个块级元素的最大长度。 */
     private static final int MAX_BLOCK = 1500;
-    /** 单行的最大长度。 */
     private static final int MAX_LINE = 900;
-    /** 两个标签之间一段文本的最大长度。超过就不查，避免对整篇报文做一次哈希。 */
     private static final int MAX_SEGMENT = 2000;
+
+    /** 结果缓存上限。界面里的文案高度重复，这层缓存是扫描路径上最划算的优化。 */
+    private static final int CACHE_MAX = 8192;
+    /** 只缓存短文本：超长 HTML 帮助文档缓存起来内存不划算。 */
+    private static final int CACHE_MAX_CHARS = 512;
+
+    /** 两代缓存：写满就整体换代，旧的一代留作只读，避免"写满就清空"把热点全部抖掉。 */
+    private volatile Map<String, Result> current = new ConcurrentHashMap<>();
+    private volatile Map<String, Result> previous = Map.of();
+    private volatile Dictionary cachedFor;
 
     // ------------------------------------------------------------------ 入口
 
-    /**
-     * 翻译一段文本。
-     *
-     * <p>无状态：只吃词库、只吐译文，不碰磁盘、不记日志。
-     */
     Result translate(Dictionary dict, String text) {
         if (text == null || text.isEmpty() || dict.isEmpty()) {
             return Result.unchanged(text);
         }
+        boolean cacheable = text.length() <= CACHE_MAX_CHARS;
+        if (cacheable) {
+            if (dict != cachedFor) {
+                current = new ConcurrentHashMap<>();
+                previous = Map.of();
+                cachedFor = dict;
+            }
+            Result cached = current.get(text);
+            if (cached == null) {
+                cached = previous.get(text);
+            }
+            if (cached != null) {
+                return cached;
+            }
+        }
+        Result result = translateUncached(dict, text);
+        if (cacheable) {
+            Map<String, Result> map = current;
+            if (map.size() >= CACHE_MAX) {
+                previous = map;
+                map = new ConcurrentHashMap<>();
+                current = map;
+            }
+            map.put(text, result);
+        }
+        return result;
+    }
 
-        // Burp 里有 "Capturing " 这种带尾空格的字面量，替换时必须把首尾空白原样还回去
+    private Result translateUncached(Dictionary dict, String text) {
+        // Burp 里有 "Capturing " 这种带尾空格的字面量，替换时要把首尾空白原样还回去
         int start = 0;
         int end = text.length();
         while (start < end && Character.isWhitespace(text.charAt(start))) {
@@ -85,33 +105,30 @@ final class TextTranslator {
         if (core.isEmpty()) {
             return Result.unchanged(text);
         }
-        // 负结果缓存：热点/兜底/点击都会反复扫同一批没命中的英文。
-        // 只缓存纯文本；HTML 还要走分段策略，不能因为整串没命中就跳过。
-        if (core.indexOf('<') < 0 && dict.isKnownMiss(core)) {
-            // 之前已经确认没译文，直接短路，省下一整套查表和正则。
-            return Result.unchanged(text);
-        }
-        if (dict.isNoise(core)) {
-            // URL、日期、哈希这类数据也缓存，避免每秒重复跑 13 条噪声正则
-            dict.rememberMiss(core);
-            return Result.unchanged(text);
-        }
 
-        // 0) 数字实体：富文本会把已译中文再转义成 "&#31449;&#28857;…"，
-        //    不解码就会当成"没汉字"的新文本，既翻不出，也匹配不上词条
         if (core.indexOf("&#") >= 0) {
+            // 顺序与历史行为保持一致：噪声在实体还原之前判断
+            if (dict.isNoise(core)) {
+                return Result.unchanged(text);
+            }
             String decoded = HtmlText.decodeEntities(core);
             if (!decoded.equals(core)) {
-                String hit = dict.lookup(decoded);
-                if (hit != null || HtmlText.containsCjk(decoded)) {
-                    return changed(wrap(text, start, end, hit != null ? hit : decoded));
+                String decodedHit = dict.lookup(decoded);
+                if (decodedHit != null || HtmlText.containsCjk(decoded)) {
+                    return changed(wrap(text, start, end, decodedHit != null ? decodedHit : decoded));
                 }
             }
-        }
-
-        // 已经是中文（含全角标点）就不用再查了。热组件每秒复核，这一步能省掉大量无谓查表
-        if (HtmlText.containsCjk(core)) {
-            return Result.unchanged(text);
+            if (HtmlText.containsCjk(core)) {
+                return Result.unchanged(text);
+            }
+        } else {
+            // 已经是中文就直接返回，连噪声正则和查表都省掉（热点复核每秒都会走到这里）
+            if (HtmlText.containsCjk(core)) {
+                return Result.unchanged(text);
+            }
+            if (dict.isNoise(core)) {
+                return Result.unchanged(text);
+            }
         }
 
         // 1) 整串精确匹配（保留尾空格的字面量靠这一步）
@@ -142,18 +159,17 @@ final class TextTranslator {
             }
         }
         if (hit != null) {
-            // 词库可能写 "MCP": "MCP" 这种自映射，不能当成"已翻译"去触发一次 setText
             String out = wrap(text, start, end, hit);
             return out.equals(text) ? Result.unchanged(text) : changed(out);
         }
 
-        // 3) 正则动态文本：Memory: 192.7MB of 3.97GB / Length: 107 / 5 highlights
+        // 3) 正则动态文本
         String replaced = dict.applyRules(core);
         if (replaced != null && !replaced.equals(core)) {
             return dynamic(wrap(text, start, end, replaced));
         }
 
-        // 3.5) 序号前缀："2. Live audit from Proxy (all traffic)" 的编号是运行时拼的
+        // 3.5) 运行时拼出来的序号前缀
         String numbered = numbered(dict, core);
         if (numbered != null) {
             return dynamic(wrap(text, start, end, numbered));
@@ -165,27 +181,17 @@ final class TextTranslator {
             if (converted != null && !converted.equals(text)) {
                 return changed(converted);
             }
-            // 结构太怪导致压平失败时，粗暴去标签再查一次整句
             String brute = flatLookup(dict, text);
             if (brute != null && !brute.equals(text)) {
                 return changed(brute);
             }
-            return Result.unchanged(text);
-        }
-
-        if (core.indexOf('<') < 0) {
-            dict.rememberMiss(core);
         }
         return Result.unchanged(text);
     }
 
     // ------------------------------------------------------------------ HTML
 
-    /**
-     * 翻译一段 HTML，按"整段 → 块级元素 → 行 → 标签间片段"逐级退让。
-     *
-     * @return 新 HTML；没有任何改动返回 {@code null}
-     */
+    /** 按"整段 → 块级元素 → 行 → 标签间片段"逐级退让；没有改动返回 {@code null}。 */
     String html(Dictionary dict, String src) {
         String flat = htmlFlat(dict, src);
         if (flat != null) {
@@ -203,35 +209,27 @@ final class TextTranslator {
     }
 
     /**
-     * 只做"整段压平"这一种尝试。
-     *
-     * <p>用于渲染视图里疑似用户网页的内容：不能逐段乱翻，但整段压平后正好命中词条，
-     * 说明它其实就是界面文案，此时替换是安全的。
-     *
-     * @return 新 HTML；未命中返回 {@code null}
+     * 只做"整段压平"这一种尝试，用于疑似用户网页：整段命中才替换。
      */
     String htmlFlat(Dictionary dict, String src) {
         HtmlText.Flat flat = HtmlText.flatten(src);
         if (flat == null) {
             return null;
         }
-        // 实体（&#8217; / &rsquo;）必须还原，否则撇号对不上，整句永远查不到
         String probe = HtmlText.probe(flat.text());
         if (probe.isEmpty() || probe.length() > MAX_FLAT_PROBE) {
             return null;
         }
-        String hit = match(dict, probe, true);
+        String hit = match(dict, probe);
         if (hit == null) {
             return null;
         }
         // 保留原文首尾结构：空状态那种 <center><br><br>…</center> 一旦被压成
-        // <html><body>译文</body></html>，居中和间距就没了，看起来像"图标和文字错位"
+        // <html><body>译文</body></html>，居中就不见了
         if (flat.first() >= 0 && flat.last() > flat.first()) {
             String before = src.substring(0, flat.first());
             String after = src.substring(flat.last());
-            // 短文案且原文没有对齐信息时补居中：中文比英文短，容易明显偏左。
-            // 但如果文字正处在 <b>/<span> 这类内联元素里，插入块级 <center> 会造成非法嵌套，
-            // 这种情况宁可不居中也不能破坏结构。
+            // 短文案补居中；文字身处内联元素时不能插块级标签
             if (flat.first() > 0 && probe.length() <= 60
                     && !HtmlText.containsIgnoreCase(before, "<center")
                     && !HtmlText.containsIgnoreCase(before, "align")
@@ -244,23 +242,19 @@ final class TextTranslator {
         return "<html><body>" + HtmlText.escape(hit) + "</body></html>";
     }
 
-    /**
-     * 按块级元素逐段翻译，保留标签结构。
-     * Burp 的设置页说明常把帮助文档整篇塞进富文本面板，一次压平必然对不上。
-     */
+    /** 按块级元素逐段翻译，保留标签结构。 */
     private String byElements(Dictionary dict, String src) {
         Matcher m = BLOCK.matcher(src);
         StringBuilder out = new StringBuilder(src.length() + 64);
         boolean changed = false;
         int last = 0;
         while (m.find()) {
-            String inner = m.group(3);
             String hit = null;
-            HtmlText.Flat flat = HtmlText.flatten(inner);
+            HtmlText.Flat flat = HtmlText.flatten(m.group(3));
             if (flat != null) {
                 String probe = HtmlText.probe(flat.text());
                 if (!probe.isEmpty() && probe.length() <= MAX_BLOCK) {
-                    hit = match(dict, probe, true);
+                    hit = match(dict, probe);
                 }
             }
             out.append(src, last, m.start());
@@ -280,13 +274,7 @@ final class TextTranslator {
         return changed ? out.toString() : null;
     }
 
-    /**
-     * 按 {@code <br>} 切成行，逐行整句匹配。Burp 的说明常是"一行一句 + 手工换行"，
-     * 整篇压平对不上，但逐行每句都能命中。
-     *
-     * <p>只替换行内的文字，{@code <br>} 和行外的标签原样保留 —— 早期版本用 split
-     * 重新拼回去，会把 {@code <center>} 这类外层结构吃掉。
-     */
+    /** 按 {@code <br>} 切成行，逐行整句匹配；只替换行内文字，行外结构原样保留。 */
     private String byLines(Dictionary dict, String src) {
         Matcher br = BR.matcher(src);
         StringBuilder out = new StringBuilder(src.length() + 32);
@@ -311,14 +299,12 @@ final class TextTranslator {
         return changed ? out.toString() : null;
     }
 
-    /** 翻译一行（内部可能还有标签，命中后按纯文本回写）。 */
     private String translateLine(Dictionary dict, String line) {
         HtmlText.Flat flat = HtmlText.flatten(line);
         if (flat == null) {
             return line;
         }
         String probe = HtmlText.probe(flat.text());
-        // 行首项目符号不属于正文，去掉才好查词，命中后原样补回
         String mark = "";
         Matcher mm = LINE_MARK.matcher(probe);
         if (mm.find()) {
@@ -328,24 +314,17 @@ final class TextTranslator {
         if (probe.length() < 2 || probe.length() > MAX_LINE) {
             return line;
         }
-        String hit = match(dict, probe, true);
+        String hit = match(dict, probe);
         if (hit == null) {
             return line;
         }
-        // 只替换文字本身，行内前缀标签（<b> 等）和行尾标签都保留
         if (flat.first() >= 0 && flat.last() > flat.first()) {
             return line.substring(0, flat.first()) + mark + HtmlText.escape(hit) + line.substring(flat.last());
         }
         return mark + HtmlText.escape(hit);
     }
 
-    /**
-     * 最保守的一层：逐个标签切开，只翻标签之间的纯文本，且要求整段命中词条。
-     * 所有原有标签都保留，不会破坏 HTML 结构。
-     *
-     * <p>{@code <style>} / {@code <script>} 内部原样跳过：CSS 选择器和 JS 代码不是界面文案，
-     * 既不该翻译，也不该当成待翻文本处理。
-     */
+    /** 最保守的一层：逐个标签切开，只翻标签之间的纯文本；style/script 原样跳过。 */
     private String bySegments(Dictionary dict, String src) {
         StringBuilder out = new StringBuilder(src.length() + 32);
         boolean changed = false;
@@ -396,7 +375,6 @@ final class TextTranslator {
         return changed ? out.toString() : null;
     }
 
-    /** 翻译两个标签之间的一段纯文本，保留其首尾空白。 */
     private String segment(Dictionary dict, String seg) {
         if (seg.isEmpty() || seg.trim().isEmpty()) {
             return seg;
@@ -410,15 +388,11 @@ final class TextTranslator {
             end--;
         }
         String core = seg.substring(start, end);
-        // 段里带实体时先还原（&rsquo; / &nbsp;），否则撇号、连字符一变就查不到
         String probe = core.indexOf('&') >= 0 ? HtmlText.probe(core) : core;
         String squashed = hasHardWrap(probe) ? SQUASH.matcher(probe).replaceAll(" ").trim() : probe;
-        String hit = null;
-        if (probe.length() <= MAX_SEGMENT) {
-            hit = match(dict, probe, true);
-        }
+        String hit = probe.length() <= MAX_SEGMENT ? match(dict, probe) : null;
         if (hit == null && !squashed.equals(probe) && squashed.length() <= MAX_SEGMENT) {
-            hit = match(dict, squashed, true);
+            hit = match(dict, squashed);
         }
         if (hit == null) {
             return seg;
@@ -432,20 +406,18 @@ final class TextTranslator {
         if (probe.length() < 6 || probe.length() > MAX_FLAT_PROBE) {
             return null;
         }
-        return match(dict, probe, true);
+        return match(dict, probe);
     }
 
     // ------------------------------------------------------------------ 编号
 
     /**
      * Burp 给任务卡自动编号（{@code "1. Live passive crawl from Proxy (all traffic)"}），
-     * 编号是运行时拼的，静态词条永远匹配不上。这里剥掉序号后翻译剩余部分。
-     *
-     * @return 译文；不适用或未命中返回 {@code null}
+     * 编号是运行时拼的，剥掉序号后翻译剩余部分。
      */
     String numbered(Dictionary dict, String core) {
         int dot = core.indexOf(". ");
-        // 序号最长三位（1. / 12. / 123.），再长就不是序号了
+        // 序号最长三位（1. / 12. / 123.）
         if (dot < 1 || dot > 3) {
             return null;
         }
@@ -455,7 +427,6 @@ final class TextTranslator {
             }
         }
         String rest = core.substring(dot + 2);
-        // 用 lookupLoose：Burp 的任务标题有时带句号，精确匹配会漏
         String translated = dict.lookupLoose(rest);
         if (translated == null) {
             translated = dict.applyRules(rest);
@@ -468,12 +439,7 @@ final class TextTranslator {
 
     // ------------------------------------------------------------------ 工具
 
-    /**
-     * 是否为"真网页"（渲染视图里用户请求回来的页面）。
-     *
-     * <p>只认真正的交互结构。{@code <meta charset>} 不算 —— Burp 自己拼的说明面板也带它，
-     * 早先因为误判，把整块设置页说明当用户网页跳过了。
-     */
+    /** 是否为"真网页"（渲染视图里用户请求回来的页面）。 */
     static boolean looksLikeWebPage(String html) {
         return HtmlText.containsIgnoreCase(html, "<script")
                 || HtmlText.containsIgnoreCase(html, "<form")
@@ -481,25 +447,16 @@ final class TextTranslator {
                 || HtmlText.containsIgnoreCase(html, "<input");
     }
 
-    /**
-     * 统一的"查词 → 正则 → 编号"流程。
-     *
-     * @return 译文；未命中或与原文相同返回 {@code null}
-     */
-    private String match(Dictionary dict, String text, boolean allowNumbered) {
-        if (text == null || text.isEmpty()) {
-            return null;
-        }
-        // 已经含中文的片段不翻译，也不该继续跑 45 条正则 —— HTML 逐段处理时
-        // 大量段落是已译内容，这一步能省掉可观的重复匹配
-        if (HtmlText.containsCjk(text)) {
+    /** 统一的"查词 → 正则 → 编号"流程；未命中或与原文相同返回 {@code null}。 */
+    private String match(Dictionary dict, String text) {
+        if (text == null || text.isEmpty() || HtmlText.containsCjk(text)) {
             return null;
         }
         String hit = dict.lookupLoose(text);
         if (hit == null) {
             hit = dict.applyRules(text);
         }
-        if (hit == null && allowNumbered) {
+        if (hit == null) {
             hit = numbered(dict, text);
         }
         return hit == null || hit.equals(text) ? null : hit;
@@ -509,7 +466,6 @@ final class TextTranslator {
         return s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0 || s.indexOf('\t') >= 0;
     }
 
-    /** 把译文塞回原文的首尾空白之间。 */
     private static String wrap(String text, int start, int end, String core) {
         if (start == 0 && end == text.length()) {
             return core;
