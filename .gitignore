@@ -1,0 +1,22 @@
+# 本地编译目录及仅编译时使用的依赖
+/build/
+/dist/
+/lib/
+*.class
+
+# 本地环境与临时文件
+*.log
+*.tmp
+*.bak
+*.bak-*
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+.env
+.env.local
+*.key
+*.pem
+*.p12
+*.jks

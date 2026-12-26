@@ -1,0 +1,120 @@
+name: 发布插件
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.deleted == false && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 检查标签和发布状态
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') { throw '版本格式应为 vX.Y.Z' }
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -ne $env:GITHUB_SHA) { throw '检出提交与事件不一致' }
+          $releases = @(gh api --paginate "$repo/releases?per_page=100" --jq '.[] | @json')
+          if ($LASTEXITCODE) { throw '无法读取发布状态' }
+          $existing = @($releases | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object tag_name -CEQ $tag)
+          if ($existing.Count -gt 1) { throw '存在重复版本' }
+          if ($existing -and !$existing[0].draft) {
+              "published=true" >> $env:GITHUB_OUTPUT
+          } else {
+              $main = gh api "$repo/commits/main" --jq .sha
+              if ($LASTEXITCODE -or $main -ne $head) { throw '只能从当前 main 发布' }
+              if ($existing) {
+                  if ($existing[0].author.login -ne 'github-actions[bot]' -or
+                      $existing[0].target_commitish -ne $head -or
+                      $existing[0].body -notlike "*<!-- run $env:GITHUB_RUN_ID -->*") {
+                      throw '已有其他草稿，拒绝覆盖'
+                  }
+                  gh api --method DELETE "$repo/releases/$($existing[0].id)"
+                  if ($LASTEXITCODE) { throw '无法清理本次运行的未完成草稿' }
+              }
+          }
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.check.outputs.published != 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: 检查并构建
+        if: steps.check.outputs.published != 'true'
+        run: |
+          git show --check --root --format= HEAD
+          if ($LASTEXITCODE) { throw '文件格式检查失败' }
+          ./build.ps1 -Clean -Version ($env:GITHUB_REF_NAME.Substring(1))
+
+      - name: 验证附件并发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED: ${{ steps.check.outputs.published }}
+        run: |
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $file = "burp-suite-zh-cn-plugin-$version.jar"
+          $verify = Join-Path $env:RUNNER_TEMP 'verify'
+          function Assert-ReleaseFiles {
+              $assets = gh release view $tag --json assets --jq '.assets[].name'
+              if ($LASTEXITCODE -or $assets.Count -ne 2 -or $assets -cnotcontains $file -or
+                  $assets -cnotcontains "$file.sha256") { throw '附件清单不完整' }
+              gh release download $tag --dir $verify --clobber
+              if ($LASTEXITCODE) { throw '附件下载失败' }
+              $jar = Join-Path $verify $file
+              $hash = (Get-FileHash -LiteralPath $jar).Hash.ToLowerInvariant()
+              if ((Get-Content -LiteralPath "$jar.sha256" -Raw).TrimEnd() -cne "$hash  $file") {
+                  throw '附件校验失败'
+              }
+              if ($env:PUBLISHED -ne 'true' -and $hash -ne (Get-FileHash "dist/$file").Hash) {
+                  throw '发布文件与本次构建不一致'
+              }
+              Write-Host "SHA256 $hash"
+          }
+          function Assert-ReleaseRef {
+              $commit = gh api "$repo/commits/$tag" --jq .sha
+              if ($LASTEXITCODE -or $commit -ne $env:GITHUB_SHA) { throw '版本标签已变化' }
+          }
+          Assert-ReleaseRef
+          if ($env:PUBLISHED -eq 'true') {
+              Assert-ReleaseFiles
+              Write-Host '已发布且附件完整，跳过重复发布'
+              exit 0
+          }
+          $dict = (Get-Content src/main/resources/dict.json -Raw | ConvertFrom-Json -AsHashtable).config.version
+          $notes = @(
+              "Burp Suite 简体中文插件 $tag · 词库 $dict · Java 17"
+              ''
+              '下载 JAR，在 Burp Suite 的 Extensions → Installed → Add 中选择 Java 并加载。更新前请移除旧版本。'
+              ''
+              '请使用随附的 .sha256 文件核对下载内容。'
+          )
+          if ($tag -eq 'v2.0.1') { $notes += '此版本已重新构建，校验值与早期发布的同名文件不同。' }
+          $body = $notes -join [Environment]::NewLine
+          $draft = "$body`n`n<!-- run $env:GITHUB_RUN_ID -->"
+          gh release create $tag "dist/$file" "dist/$file.sha256" --verify-tag --target $env:GITHUB_SHA --draft --title $tag --notes $draft
+          if ($LASTEXITCODE) { throw '草稿创建或上传失败' }
+          Assert-ReleaseFiles
+          Assert-ReleaseRef
+          gh release edit $tag --draft=false --latest --notes $body
+          if ($LASTEXITCODE) { throw '发布失败' }
+          Assert-ReleaseFiles

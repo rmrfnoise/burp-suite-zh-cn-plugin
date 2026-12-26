@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.java text
+*.json text
+*.ps1 text
+*.md text
+*.yml text
+*.jar binary
+*.class binary
